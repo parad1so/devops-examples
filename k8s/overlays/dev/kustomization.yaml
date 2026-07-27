@@ -1,0 +1,33 @@
+# DEV overlay: тот же base, но свой namespace, 1 реплика, dev-БД и dev-хост.
+# CI/CD (Argo CD) применяет именно overlay — один код, разные окружения.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: app-dev
+
+resources:
+  - ../../base
+
+# Подмена образа на конкретный тег — то, что бампает CI при релизе (kustomize
+# edit set image ...), после чего Argo CD синкает кластер.
+images:
+  - name: registry.example.com/myapp/backend
+    newTag: dev-latest
+
+# Патч отличий окружения поверх base.
+patches:
+  - target: { kind: Deployment, name: backend }
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/env/1/value
+        value: app_dev
+  - target: { kind: Ingress, name: app-ingress-api }
+    patch: |
+      - op: replace
+        path: /spec/rules/0/host
+        value: dev.example.com
+  - target: { kind: Ingress, name: app-ingress-web }
+    patch: |
+      - op: replace
+        path: /spec/rules/0/host
+        value: dev.example.com

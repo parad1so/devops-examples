@@ -1,0 +1,56 @@
+# Multi-stage сборка Python-сервиса на Wolfi (Chainguard) base.
+# Wolfi: glibc (Python manylinux wheels ставятся без боли, в отличие от Alpine
+# musl), daily CVE-rebuild, SBOM/signed. Multi-stage: builder с pip собирает
+# venv → минимальный runtime без pip/build-base (меньше размер и площадь CVE).
+
+# ─────────────────────────────────────────────────────────────
+# Stage 1: build (pip, build-base, requirements.txt)
+# ─────────────────────────────────────────────────────────────
+FROM registry.example.com/myapp/wolfi-base:latest AS builder
+
+# build-base (gcc) — safety net: если для пакета нет manylinux wheel и нужна
+# компиляция из sdist. Только на builder-стадии, в runtime его нет.
+RUN apk add --no-cache --repository=https://packages.wolfi.dev/os \
+    python-3.11 py3.11-pip build-base
+
+WORKDIR /build
+COPY requirements.txt .
+
+# Ставим зависимости в изолированный venv и выпиливаем pip/setuptools/wheel
+# из runtime-venv (CVE-гигиена + размер).
+RUN python3.11 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir --no-compile -r requirements.txt \
+    && /opt/venv/bin/pip uninstall -y pip setuptools wheel \
+    && find /opt/venv -depth -type d \( -iname 'setuptools*' -o -iname 'wheel*' -o -iname 'pkg_resources*' \) -exec rm -rf {} + 2>/dev/null || true \
+    && find /opt/venv -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true \
+    && find /opt/venv -name "*.pyc" -delete
+
+# ─────────────────────────────────────────────────────────────
+# Stage 2: runtime (тонкий, без pip/build-base)
+# ─────────────────────────────────────────────────────────────
+FROM registry.example.com/myapp/wolfi-base:latest
+
+# tini — proper PID 1: жнёт зомби, форвардит сигналы (SIGTERM → graceful
+# rollout в k8s). apk upgrade — подтянуть свежие патчи base-слоя.
+# APK_CACHE_BUST (CI передаёт pipeline id) инвалидирует BuildKit-кэш этого
+# слоя, иначе registry-cache зафризил бы старые пакеты и Trivy ловил бы CVE.
+ARG APK_CACHE_BUST=0
+RUN echo "cache-bust: ${APK_CACHE_BUST}" \
+    && apk upgrade --no-cache --repository=https://packages.wolfi.dev/os \
+    && apk add --no-cache --repository=https://packages.wolfi.dev/os python-3.11 tini
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH"
+
+WORKDIR /app
+
+COPY --from=builder /opt/venv /opt/venv
+COPY . .
+
+# non-root по Chainguard-convention: uid 65532 (nonroot) уже есть в base.
+USER 65532:65532
+
+# exec-form CMD: в Wolfi нет shell. tini форвардит SIGTERM к uvicorn.
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]

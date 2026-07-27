@@ -1,0 +1,34 @@
+# PROD overlay: свой namespace, 2 реплики (HA на уровне приложения),
+# пиннинг образа на semver-тег (не latest — воспроизводимость релиза).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: app-prod
+
+resources:
+  - ../../base
+
+images:
+  - name: registry.example.com/myapp/backend
+    newTag: v1.4.0        # прод пинится на конкретный релиз
+
+replicas:
+  - name: backend
+    count: 2
+
+patches:
+  - target: { kind: Deployment, name: backend }
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/env/1/value
+        value: app_prod
+  - target: { kind: Ingress, name: app-ingress-api }
+    patch: |
+      - op: replace
+        path: /spec/rules/0/host
+        value: example.com
+  - target: { kind: Ingress, name: app-ingress-web }
+    patch: |
+      - op: replace
+        path: /spec/rules/0/host
+        value: example.com

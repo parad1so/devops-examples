@@ -1,0 +1,166 @@
+# CI/CD pipeline (self-hosted GitLab).
+#
+# Модель: CI собирает и проверяет артефакт (test → build → scan → release).
+# Деплой — GitOps: bump image tag в infra-репо → Argo CD auto-sync (CI в
+# инфраструктуру не пишет, единый источник правды — git).
+#
+# Билдер: BuildKit rootless — сборка образов без privileged.
+# Тег образа: push в main → $CI_COMMIT_SHORT_SHA; git tag vX.Y.Z → semver-образ.
+
+stages:
+  - test
+  - build
+  - scan
+  - release
+
+.watched-paths: &watched_paths
+  - backend/**/*
+  - frontend/**/*
+  - .gitlab-ci.yml
+
+workflow:
+  rules:
+    - if: '$CI_COMMIT_TAG'
+      variables: { IMAGE_TAG: '$CI_COMMIT_TAG' }
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes: *watched_paths
+      variables: { IMAGE_TAG: '$CI_COMMIT_SHORT_SHA' }
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: *watched_paths
+      variables: { IMAGE_TAG: '$CI_COMMIT_SHORT_SHA' }
+    - when: never
+
+variables:
+  CI_REGISTRY_IMAGE: $CI_REGISTRY/$CI_PROJECT_PATH
+
+default:
+  tags: [docker, buildkit]
+
+# ═════════════════════════ test ═════════════════════════
+# Бэкенд-тесты на РЕАЛЬНЫХ Postgres + Redis (сервисы job'а), не на моках —
+# ловим то, что мок не покажет. Эфемерные креды (trust-auth), НЕ prod.
+test-backend:
+  stage: test
+  image: python:3.11-slim
+  interruptible: true
+  services:
+    - { name: postgres:15-alpine, alias: postgres }
+    - { name: redis:7-alpine, alias: redis }
+  variables:
+    POSTGRES_DB: app_test
+    POSTGRES_USER: ci_test
+    POSTGRES_PASSWORD: ci_ephemeral_pw
+    POSTGRES_HOST_AUTH_METHOD: trust
+    DATABASE_URL: "postgresql://ci_test:ci_ephemeral_pw@postgres:5432/app_test"
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends libpq-dev gcc
+    - pip install --no-cache-dir -r backend/requirements.txt -r backend/requirements-dev.txt
+    - cd backend && PYTHONPATH=. alembic upgrade head    # схема на свежий postgres
+  script:
+    - PYTHONPATH=. pytest tests/
+    - PYTHONPATH=. mypy . --ignore-missing-imports        # типы — блокирующий гейт
+    - PYTHONPATH=. flake8 . --select=E9,F63,F7,F82 --show-source
+
+# Миграции: upgrade → downgrade base → upgrade (ловит сломанный downgrade).
+test-migrations:
+  stage: test
+  image: python:3.11-slim
+  services:
+    - { name: postgres:15-alpine, alias: postgres }
+  variables:
+    POSTGRES_HOST_AUTH_METHOD: trust
+    DATABASE_URL: "postgresql://ci_test@postgres:5432/app_test"
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends libpq-dev gcc
+    - pip install --no-cache-dir -r backend/requirements.txt
+  script:
+    - cd backend
+    - PYTHONPATH=. alembic upgrade head
+    - PYTHONPATH=. alembic downgrade base
+    - PYTHONPATH=. alembic upgrade head
+
+test-frontend:
+  stage: test
+  image: node:24-alpine
+  interruptible: true
+  before_script:
+    - corepack enable
+    - cd frontend && pnpm install --frozen-lockfile
+  script:
+    - pnpm test           # vitest run
+    - pnpm lint           # biome check
+    - pnpm typecheck      # tsc --noEmit
+
+# ═══════════════ build (BuildKit rootless + registry-cache) ═══════════════
+.buildkit:
+  stage: build
+  image:
+    name: moby/buildkit:v0.30.0-rootless
+    entrypoint: [""]
+  variables:
+    BUILDKITD_FLAGS: --oci-worker-no-process-sandbox    # rootless без privileged
+  before_script:
+    - mkdir -p ~/.docker
+    - |
+      AUTH=$(printf '%s:%s' "${CI_REGISTRY_USER}" "${CI_JOB_TOKEN}" | base64 | tr -d '\n')
+      echo "{\"auths\":{\"${CI_REGISTRY}\":{\"auth\":\"${AUTH}\"}}}" > ~/.docker/config.json
+
+build-backend:
+  extends: .buildkit
+  needs: [test-backend]
+  script:
+    - |
+      buildctl-daemonless.sh build \
+        --frontend=dockerfile.v0 \
+        --local context=backend --local dockerfile=backend \
+        --opt filename=Dockerfile.backend \
+        --opt build-arg:APK_CACHE_BUST=${CI_PIPELINE_IID} \
+        --import-cache type=registry,ref=${CI_REGISTRY_IMAGE}/backend:cache \
+        --export-cache type=registry,ref=${CI_REGISTRY_IMAGE}/backend:cache,mode=max \
+        --output type=image,name=${CI_REGISTRY_IMAGE}/backend:${IMAGE_TAG},push=true
+
+build-frontend:
+  extends: .buildkit
+  needs: [test-frontend]
+  script:
+    # multi-arch: amd64 + arm64 → manifest-list (kubelet каждой ноды тянет свой слой).
+    - |
+      buildctl-daemonless.sh build \
+        --frontend=dockerfile.v0 \
+        --opt platform=linux/amd64,linux/arm64 \
+        --local context=frontend --local dockerfile=frontend \
+        --opt filename=Dockerfile.frontend \
+        --opt build-arg:VITE_APP_VERSION=${IMAGE_TAG} \
+        --opt build-arg:APK_CACHE_BUST=${CI_PIPELINE_IID} \
+        --output type=image,name=${CI_REGISTRY_IMAGE}/frontend:${IMAGE_TAG},push=true
+
+# ═══════════════════════ scan (Trivy: CVE + secrets) ═══════════════════════
+.trivy:
+  stage: scan
+  image:
+    name: aquasec/trivy:0.71.2
+    entrypoint: [""]
+  variables:
+    TRIVY_USERNAME: $CI_REGISTRY_USER
+    TRIVY_PASSWORD: $CI_JOB_TOKEN
+  allow_failure: true    # на этапе разработки — warning; в проде → блокер
+
+scan-backend:
+  extends: .trivy
+  needs: [build-backend]
+  script:
+    - trivy image --scanners vuln,secret --severity HIGH,CRITICAL --exit-code 1 ${CI_REGISTRY_IMAGE}/backend:${IMAGE_TAG}
+
+# ═══════════════════════ release (semver-авто) ═══════════════════════
+# semantic-release: conventional commits с последнего тега → bump → git-tag
+# vX.Y.Z + GitLab Release. Tag триггерит build по $CI_COMMIT_TAG (semver-образ).
+semver-release:
+  stage: release
+  image: node:24-alpine
+  interruptible: false
+  before_script:
+    - apk add --no-cache git
+  script:
+    - npx -y -p semantic-release@25 -p @semantic-release/gitlab@13 semantic-release
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'

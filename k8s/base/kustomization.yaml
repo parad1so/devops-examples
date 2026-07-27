@@ -1,0 +1,11 @@
+# База — общие манифесты. Окружения (overlays) наследуют её и патчат отличия.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - deployment.yaml
+  - service.yaml
+  - ingress.yaml
+
+commonLabels:
+  managed-by: kustomize

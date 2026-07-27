@@ -1,0 +1,87 @@
+# Backend Deployment. Секреты — через secretKeyRef (в git только ССЫЛКИ на
+# ключи, сами значения — в k8s Secret, зашифрованном SOPS). RollingUpdate,
+# health-probes, initContainer ждёт БД перед стартом, non-root securityContext.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  labels:
+    app: backend
+spec:
+  replicas: 1
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      app: backend
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 25%
+  template:
+    metadata:
+      labels:
+        app: backend
+    spec:
+      imagePullSecrets:
+        - name: registry-credentials
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+      # initContainer: не стартуем API, пока Postgres не готов принимать соединения.
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:15-alpine
+          command: ["sh", "-c", "until pg_isready; do echo waiting for postgres; sleep 2; done"]
+          env:
+            - name: PGHOST
+              value: postgres
+            - name: PGPORT
+              value: "5432"
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef: { name: db-secrets, key: user }
+      containers:
+        - name: api
+          image: registry.example.com/myapp/backend:latest   # overlay подменяет тег
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          env:
+            - name: PGHOST
+              value: postgres
+            - name: PGDATABASE
+              value: app                          # overlay подменяет на app_dev / app_prod
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef: { name: db-secrets, key: user }
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-secrets, key: password }
+            - name: REDIS_HOST
+              value: redis
+            - name: S3_ENDPOINT
+              value: minio:9000
+            - name: S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef: { name: object-storage, key: access-key }
+            - name: S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef: { name: object-storage, key: secret-key }
+          # 3 probe: startup (медленный старт), liveness (перезапуск), readiness
+          # (вывод из балансировки без рестарта). Разделение — корректный rollout.
+          startupProbe:
+            httpGet: { path: /health/ready, port: 8000 }
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: { path: /health/live, port: 8000 }
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /health/ready, port: 8000 }
+            periodSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 512Mi }
